@@ -308,6 +308,47 @@ function pageHasContent(blocks?: BlockChildren | null): boolean {
 }
 
 /**
+ * 获取当前正在编辑的块 uuid；不在编辑态时返回 null
+ */
+async function getEditingBlockUuid(): Promise<string | null> {
+	try {
+		// 编辑态下 checkEditing 返回正在编辑块的 uuid（真值），否则返回 false
+		const editing = await logseq.Editor.checkEditing();
+		if (!editing) return null;
+		if (typeof editing === "string") return editing;
+		// 兜底：只拿到 true 时，用 getCurrentBlock 取正在编辑的块
+		const currentBlock = await logseq.Editor.getCurrentBlock();
+		return currentBlock?.uuid ?? null;
+	} catch (error) {
+		console.error("Error in getEditingBlockUuid:", error);
+		return null;
+	}
+}
+
+/**
+ * updateBlock 前的写入守卫：
+ * 1. 目标块正在被编辑——编辑器里的输入可能还没提交到 DB，
+ *    整块 updateBlock 会用 DB 里的旧内容覆盖掉用户正在输入的内容；
+ * 2. 内容在读取后又变了——计算新内容所用的快照已过期。
+ * 两种情况都跳过本轮，等下一次 save-block 触发时用最新内容重算。
+ */
+async function isSafeToWriteBlock(
+	blockUuid: string,
+	expectedContent: string,
+): Promise<boolean> {
+	if ((await getEditingBlockUuid()) === blockUuid) {
+		console.log(`[guard] block ${blockUuid} 正在编辑中，跳过本轮写入`);
+		return false;
+	}
+	const latestBlock = await logseq.Editor.getBlock(blockUuid);
+	if (latestBlock && latestBlock.content !== expectedContent) {
+		console.log(`[guard] block ${blockUuid} 内容在读取后已变化，跳过本轮写入`);
+		return false;
+	}
+	return true;
+}
+
+/**
  * 带串行锁的页面更新入口
  * 保证同一 pageId 的 checkAndUpdatePage 不会并发执行
  * @param repairOnly 只修复已有属性，不给还没有属性的页面新增（进入页面时用）
@@ -544,6 +585,16 @@ async function handleDate(
 		return;
 	}
 
+	// 编辑守卫：页面第一个块（写入目标）正在被编辑时，本轮不写入。
+	// 编辑器里的最新输入可能还没提交到 DB，整块覆盖会把用户输入到一半的
+	// tags 等内容刷掉；用户离开该块时的 save-block 会重新触发并补上属性。
+	if ((await getEditingBlockUuid()) === currentBlocksTree[0].uuid) {
+		console.log(
+			`[guard] block ${currentBlocksTree[0].uuid} 正在编辑中，本轮跳过，等编辑结束后再处理`,
+		);
+		return;
+	}
+
 	// repairOnly（进入页面）表示没有内容变化，此时不检查也不改写 updated
 	if (
 		firstBlock.content?.includes(`${createTimePropertyName}:: `) &&
@@ -753,6 +804,11 @@ async function updateExistingProperties(
 		return;
 	}
 
+	// 写入守卫：目标块没在编辑、且内容和计算 newContent 所用的快照一致才写
+	if (!(await isSafeToWriteBlock(blockUuid, firstBlock.content ?? ""))) {
+		return;
+	}
+
 	await logseq.Editor.updateBlock(blockUuid, newContent);
 }
 
@@ -783,6 +839,10 @@ async function addNewProperties(
 		const newContent = `${oldContent.trimEnd()}\n${createTimePropertyName}:: [[${createdAt}]]${updatedPart}\n`;
 		console.log("准备更新块", { blockUuid, oldContent, newContent });
 		try {
+			// 写入守卫：目标块没在编辑、且内容和构建 newContent 所用的快照一致才写
+			if (!(await isSafeToWriteBlock(blockUuid, oldContent ?? ""))) {
+				return;
+			}
 			await logseq.Editor.updateBlock(blockUuid, newContent);
 			console.log("块更新成功");
 		} catch (error) {
