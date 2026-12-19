@@ -595,11 +595,10 @@ async function handleDate(
 		return;
 	}
 
-	// repairOnly（进入页面）表示没有内容变化，此时不检查也不改写 updated
+	// repairOnly（进入页面）时也检查 updated 是否正确：已存在但过期就要修复
 	if (
 		firstBlock.content?.includes(`${createTimePropertyName}:: `) &&
-		(repairOnly ||
-			firstBlock.content?.includes(`${updateTimePropertyName}:: `))
+		firstBlock.content?.includes(`${updateTimePropertyName}:: `)
 	) {
 		const created = firstBlock.content?.match(
 			new RegExp(`${createTimePropertyName}:: \\[\\[([^\\]]+)\\]\\](?:\\r?\\n|$)`),
@@ -634,7 +633,7 @@ async function handleDate(
 			createdIsCorrect,
 		});
 
-		if (created && (repairOnly || updatedCorrect) && createdIsCorrect) {
+		if (created && updatedCorrect && createdIsCorrect) {
 			console.log(
 				"handleDate 提前退出: 满足退出条件（已存在 created、updated 正确，且创建时间正确或未开启强制更新）",
 			);
@@ -720,9 +719,9 @@ async function updateExistingProperties(
 	let newContent = oldContent.trim();
 
 	// 更新 updated 属性
-	// repairOnly（进入页面）时本次没有内容变化，绝不写 updated
-	if (repairOnly) {
-		console.log("跳过 updated 属性（repairOnly：本次没有内容变化）");
+	// repairOnly（进入页面）不新增缺失的 updated，但已存在且过期的要修好
+	if (repairOnly && !oldContent.includes(`${updateTimePropertyName}:: `)) {
+		console.log("跳过新增 updated 属性（repairOnly：本次没有内容变化）");
 	} else if (oldContent.includes(`${updateTimePropertyName}:: `)) {
 		console.log("更新已有的 updated 属性");
 		const oldRegex = new RegExp(
