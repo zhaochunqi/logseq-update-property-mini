@@ -466,14 +466,24 @@ async function checkAndUpdatePage(currentPage: PageEntity, repairOnly = false) {
 		// 检查页面是否应该被忽略
 		if (shouldIgnorePage(currentPage, ignorePages)) return;
 
-		const updatedAt = currentPage.updatedAt as number;
+		const pageId = currentPage.id as number;
 		const fileId = currentPage.file?.id;
 
-		// 获取配置和时间
+		// 获取配置和时间（git 查询可能很慢，期间用户可能继续编辑页面）
 		const [userConfigs, resolvedCreatedAtMs] = await Promise.all([
 			logseq.App.getUserConfigs(),
 			getPageCreationTime(fileId, useGitCreationTime),
 		]);
+
+		// 在写入前重新读取页面，避免用过期的 updatedAt 快照覆盖掉更新的值
+		const latestPage = pageId
+			? await logseq.Editor.getPage(pageId, { includeChildren: false })
+			: currentPage;
+		const page = latestPage ?? currentPage;
+		if (!page.updatedAt) return;
+		if (shouldIgnorePage(page, ignorePages)) return;
+
+		const updatedAt = page.updatedAt as number;
 
 		// 如果无法获取 Git 时间，使用当前时间作为 fallback（但标记这是一个 fallback）
 		const isFallbackCreationTime = resolvedCreatedAtMs === null;
@@ -488,7 +498,7 @@ async function checkAndUpdatePage(currentPage: PageEntity, repairOnly = false) {
 		);
 
 		await handleDate(
-			currentPage.uuid,
+			page.uuid,
 			formattedUpdatedAt,
 			formattedCreatedAt,
 			updateTimePropertyName,
@@ -725,15 +735,40 @@ async function updateExistingProperties(
 	} else if (oldContent.includes(`${updateTimePropertyName}:: `)) {
 		console.log("更新已有的 updated 属性");
 		const oldRegex = new RegExp(
-			`${updateTimePropertyName}:: \\[\\[[^\\]]+\\]\\](?:\\r?\\n|$)`,
+			`${updateTimePropertyName}:: \\[\\[[^\\]]+\\]\\]`,
 		);
 		const oldMatch = oldContent.match(oldRegex);
 		console.log("旧的 updated 属性:", oldMatch ? oldMatch[0] : "未找到匹配");
 
-		newContent = newContent.replace(
-			oldRegex,
-			`${updateTimePropertyName}:: [[${updatedAt}]]\n`,
+		// 防御规则：updated 只能往前走，不能因为页面快照过期而回退
+		const oldUpdatedValue = oldContent.match(
+			new RegExp(`${updateTimePropertyName}:: \\[\\[([^\\]]+)\\]\\]`),
 		);
+		let shouldUpdateUpdated = true;
+		if (oldUpdatedValue) {
+			const existingDate = parse(
+				oldUpdatedValue[1],
+				preferredDateFormat,
+				new Date(),
+			);
+			const newDate = parse(updatedAt, preferredDateFormat, new Date());
+			if (isValid(existingDate) && isValid(newDate) && newDate < existingDate) {
+				shouldUpdateUpdated = false;
+				console.log(
+					`[guard] 不覆盖 updated: 新日期 (${updatedAt}) 早于已有日期 (${oldUpdatedValue[1]})`,
+				);
+			}
+		}
+
+		if (shouldUpdateUpdated) {
+			const replaceRegex = new RegExp(
+				`${updateTimePropertyName}:: \\[\\[[^\\]]+\\]\\](?:\\r?\\n|$)`,
+			);
+			newContent = newContent.replace(
+				replaceRegex,
+				`${updateTimePropertyName}:: [[${updatedAt}]]\n`,
+			);
+		}
 	} else {
 		// 如果没有 updated 属性，添加它
 		console.log("添加新的 updated 属性");
